@@ -37,6 +37,20 @@ sudo ./xdpguard stats
 
 `run` attaches in native (driver) mode when the driver supports it, and falls back to generic mode otherwise (`--mode` forces one). Maps are pinned in `/sys/fs/bpf/xdpguard`, which lets the other commands change bans while `run` is active. Bans also survive a restart of `run`; use `--cleanup` to remove them on exit.
 
+## Run as a service
+
+Edit the interface in `xdpguard.service`, then:
+
+```sh
+sudo install -m 0755 xdpguard /usr/local/bin/
+sudo install -m 0644 xdpguard.service /etc/systemd/system/
+sudo systemctl enable --now xdpguard
+```
+
+## Use with ssh-ips
+
+[ssh-ips](https://github.com/silentkernel604/ssh-ips) bans addresses after repeated failed SSH logins. With `BACKEND=xdpguard` in `/etc/ssh-ips.conf`, it sends its bans here (`xdpguard ban IP --for 1800s`) instead of to iptables. It still restores them after a restart and releases them early when an address becomes trusted. Expiry stays in the kernel, so bans end on time even if both services stop.
+
 ## Design
 
 - **Blocklist:** two `LPM_TRIE` maps (IPv4 and IPv6) of up to 1M networks each. IPv4-mapped IPv6 bans become IPv4 bans.
@@ -81,6 +95,5 @@ cmd/xdpguard/           CLI and metrics
 
 ## Roadmap
 
-- ssh-ips backend: write ssh-ips bans into the blocklist instead of iptables
 - Benchmark against iptables and nftables sets with a packet generator
 - Blocklist feed refresh (download, diff, apply)

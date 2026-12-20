@@ -1,0 +1,13 @@
+[Unit]
+Description=XDP blocklist and SSH rate limiting
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Set the interface that faces the internet.
+ExecStart=/usr/local/bin/xdpguard run --iface eth0 --port 22 --syn-rate 5 --syn-burst 20 --metrics 127.0.0.1:9435
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
