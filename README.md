@@ -64,6 +64,8 @@ sudo systemctl enable --now xdpguard
 
 Times include the generator's share, which is the same in every row. xdpguard drops about 28% more packets per core than ipset, and its cost doesn't grow with the list. When packets arrive as `sk_buff`s (generic mode, veth), it is the **slowest** option, so prefer ipset or nftables there.
 
+The SYN limiter was compared with iptables `hashlimit` and an nftables dynamic set. Against up to 1,000 sources it limits the same and costs the least (644–676 ns per SYN against 819–925 ns). Against floods from 100k or more sources, every per-source limiter costs more than no filter, and xdpguard the most; see [Limits](#limits).
+
 ## Design
 
 - **Blocklist:** two `LPM_TRIE` maps (IPv4 and IPv6) of up to 1M networks each. IPv4-mapped IPv6 bans become IPv4 bans.
@@ -93,7 +95,7 @@ Checked end-to-end on a veth pair with a network namespace as the attacker, in n
 
 ## Limits
 
-- **Spoofed SYN floods:** a per-source limit doesn't stop floods with random source addresses. Each source looks new, and the LRU map churns. For those, rely on SYN cookies (`net.ipv4.tcp_syncookies`). xdpguard targets real sources: brute force, scanners, botnets and known-bad feeds.
+- **Spoofed or very wide SYN floods:** a per-source limit doesn't stop floods with random source addresses. Each source looks new, and the LRU map churns. In the [SYN benchmark](bench/README.md#benchmark-syn-rate-limiter), a flood from 100k sources cost 3.3 times more per SYN with the limiter on than with no filter, and 7.7 times more from 1M sources; hashlimit and nftables also cost more, but less. For those floods, rely on SYN cookies (`net.ipv4.tcp_syncookies`) and leave `--port` off. xdpguard targets real sources: brute force, scanners, botnets and known-bad feeds. Against up to 1,000 sources it was the cheapest of the three limiters (644–676 ns per SYN against 819–925 ns).
 - **Ingress only:** XDP only sees packets arriving on the attached interface. Attach to each interface that needs protection.
 - **NAT and shared addresses:** clients behind one NAT address share a rate limit and share bans.
 - **Generic mode, or traffic already in `sk_buff`s (veth):** xdpguard works there, but in the benchmark it was slower than ipset and nftables, and it added 190–200 ns to legitimate packets. Use native mode on a NIC whose driver supports XDP.
@@ -102,12 +104,13 @@ Checked end-to-end on a veth pair with a network namespace as the attacker, in n
 
 ```text
 bpf/xdpguard.c          the XDP program
-bench/                  benchmark against nftables, ipset and iptables
+bench/                  benchmarks against nftables, ipset, iptables and hashlimit
 internal/guard/         loader, map management (generated bindings: xdpguard_bpfel.*)
 cmd/xdpguard/           CLI and metrics
 ```
 
 ## Roadmap
 
-- Benchmark on a physical NIC with an external generator, and with many sources
+- Benchmark on a physical NIC with an external generator, and with RSS over several CPUs
+- Cheaper SYN state under many sources: per-CPU LRU (`BPF_F_NO_COMMON_LRU`), smaller entries, or a global SYN-rate check before tracking sources
 - Blocklist feed refresh (download, diff, apply)
