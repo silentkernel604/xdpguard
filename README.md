@@ -51,6 +51,19 @@ sudo systemctl enable --now xdpguard
 
 [ssh-ips](https://github.com/silentkernel604/ssh-ips) bans addresses after repeated failed SSH logins. With `BACKEND=xdpguard` in `/etc/ssh-ips.conf`, it sends its bans here (`xdpguard ban IP --for 1800s`) instead of to iptables. It still restores them after a restart and releases them early when an address becomes trusted. Expiry stays in the kernel, so bans end on time even if both services stop.
 
+## Performance
+
+`bench/` compares xdpguard with nftables, ipset and plain iptables. It floods packets on a single core of a 4-vCPU VM, in a veth setup that emulates a NIC driver; see [bench/README.md](bench/README.md) for method and caveats.
+
+| | Drop, 1 entry | Drop, 1M entries | Added to legitimate traffic, 1M entries |
+| --- | ---: | ---: | ---: |
+| **xdpguard** (XDP) | **612 ns** | **616 ns** | +31 ns |
+| ipset (iptables raw) | 783 ns | 791 ns | +25 ns |
+| nftables set (ingress) | 740 ns | 885 ns | +198 ns |
+| iptables rules (raw), 10k rules | 767 ns (1 rule) | 44,393 ns (10k) | +43,570 ns (10k) |
+
+Times include the generator's share, which is the same in every row. xdpguard drops about 28% more packets per core than ipset, and its cost doesn't grow with the list. When packets arrive as `sk_buff`s (generic mode, veth), it is the **slowest** option, so prefer ipset or nftables there.
+
 ## Design
 
 - **Blocklist:** two `LPM_TRIE` maps (IPv4 and IPv6) of up to 1M networks each. IPv4-mapped IPv6 bans become IPv4 bans.
@@ -83,17 +96,18 @@ Checked end-to-end on a veth pair with a network namespace as the attacker, in n
 - **Spoofed SYN floods:** a per-source limit doesn't stop floods with random source addresses. Each source looks new, and the LRU map churns. For those, rely on SYN cookies (`net.ipv4.tcp_syncookies`). xdpguard targets real sources: brute force, scanners, botnets and known-bad feeds.
 - **Ingress only:** XDP only sees packets arriving on the attached interface. Attach to each interface that needs protection.
 - **NAT and shared addresses:** clients behind one NAT address share a rate limit and share bans.
-- **Generic mode:** it works on any interface, but runs after the kernel has allocated the packet, so most of the speed advantage is lost.
+- **Generic mode, or traffic already in `sk_buff`s (veth):** xdpguard works there, but in the benchmark it was slower than ipset and nftables, and it added 190–200 ns to legitimate packets. Use native mode on a NIC whose driver supports XDP.
 
 ## Layout
 
 ```text
 bpf/xdpguard.c          the XDP program
+bench/                  benchmark against nftables, ipset and iptables
 internal/guard/         loader, map management (generated bindings: xdpguard_bpfel.*)
 cmd/xdpguard/           CLI and metrics
 ```
 
 ## Roadmap
 
-- Benchmark against iptables and nftables sets with a packet generator
+- Benchmark on a physical NIC with an external generator, and with many sources
 - Blocklist feed refresh (download, diff, apply)
