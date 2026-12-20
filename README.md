@@ -1,1 +1,86 @@
 # xdpguard
+
+Drops traffic from blocked networks and rate-limits new TCP connections per source, using an **XDP** eBPF program. Packets are dropped in the NIC driver, before the kernel allocates anything for them.
+
+```text
+packet ─► XDP program (in the driver)
+            ├─ not IPv4/IPv6 or truncated ─────────────► pass
+            ├─ source in blocklist, ban active ────────► DROP   (LPM trie, IPv4 + IPv6, CIDRs)
+            ├─ TCP SYN to protected port, over rate ───► DROP   (per-source GCRA, LRU map)
+            └─ otherwise ──────────────────────────────► pass
+Go control plane: load, attach, ban/unban, sweep expired bans, Prometheus metrics
+```
+
+## Why
+
+iptables and nftables handle a few thousand rules well. They struggle with blocklist feeds of millions of networks, and with floods where per-packet cost matters. An XDP program looks up the source in a longest-prefix-match trie and drops the packet before an `sk_buff` exists.
+
+## Quick start
+
+Needs Linux 5.8+, root, and Go. clang and libbpf-dev are needed only to change the C code: the compiled program is committed.
+
+```sh
+make build
+sudo ./xdpguard run --iface eth0 --port 22 --syn-rate 5 --syn-burst 20 --metrics :9435
+```
+
+In another terminal:
+
+```sh
+sudo ./xdpguard ban 203.0.113.7 --for 30m
+sudo ./xdpguard ban 198.51.100.0/24 2001:db8:bad::/48
+sudo ./xdpguard ban -f feeds/drop.txt        # one address or CIDR per line, # comments
+sudo ./xdpguard list
+sudo ./xdpguard unban 198.51.100.0/24
+sudo ./xdpguard stats
+```
+
+`run` attaches in native (driver) mode when the driver supports it, and falls back to generic mode otherwise (`--mode` forces one). Maps are pinned in `/sys/fs/bpf/xdpguard`, which lets the other commands change bans while `run` is active. Bans also survive a restart of `run`; use `--cleanup` to remove them on exit.
+
+## Design
+
+- **Blocklist:** two `LPM_TRIE` maps (IPv4 and IPv6) of up to 1M networks each. IPv4-mapped IPv6 bans become IPv4 bans.
+- **Expiry in the kernel:** each ban stores its expiry in `CLOCK_BOOTTIME`, which wall-clock changes don't affect. The program checks it on every packet, so a ban ends on time even if xdpguard has stopped. `run` also deletes expired entries every 10 seconds to free space.
+- **Rate limit:** GCRA (generic cell rate algorithm) on TCP SYNs without ACK, per source, for the ports given with `--port`. It keeps one 64-bit timestamp per source, in an `LRU_HASH` of 256k sources. CPUs updating the same source at once can let a few extra SYNs through. That's acceptable for flood control, and it avoids locks.
+- **Parsing:** handles up to two VLAN tags. IPv4 fragments other than the first are never rate limited, because only the first carries the TCP header. IPv6 extension headers aren't walked, so such packets are never rate limited.
+- **Counters:** packets and bytes per verdict in a per-CPU array, exposed by `stats` and as `xdpguard_packets_total`, `xdpguard_bytes_total` and `xdpguard_bans` on `--metrics`.
+
+## Tested
+
+`make test-kernel` (run in CI with `sudo`) loads the program and runs it inside the kernel on crafted packets with `BPF_PROG_TEST_RUN`. It covers:
+
+- IPv4 and IPv6 CIDR bans, expired bans, and unban
+- the SYN burst limit, and that ACK packets and unprotected ports are never limited
+- VLAN tags, ARP, truncated packets, and the counters
+
+Checked end-to-end on a veth pair with a network namespace as the attacker, in native mode:
+
+| Check | Result |
+| --- | --- |
+| Ping from a banned address / CIDR | dropped, other sources unaffected |
+| `unban` | traffic passes again immediately |
+| 10 rapid connections, limit 2/s burst 3 | 6 accepted (4 at once + 2 refilled while the rest waited), 4 dropped |
+| Pause of 2 s | accepted again |
+| Restart of `run` | bans kept |
+| Stop | program detached |
+
+## Limits
+
+- **Spoofed SYN floods:** a per-source limit doesn't stop floods with random source addresses. Each source looks new, and the LRU map churns. For those, rely on SYN cookies (`net.ipv4.tcp_syncookies`). xdpguard targets real sources: brute force, scanners, botnets and known-bad feeds.
+- **Ingress only:** XDP only sees packets arriving on the attached interface. Attach to each interface that needs protection.
+- **NAT and shared addresses:** clients behind one NAT address share a rate limit and share bans.
+- **Generic mode:** it works on any interface, but runs after the kernel has allocated the packet, so most of the speed advantage is lost.
+
+## Layout
+
+```text
+bpf/xdpguard.c          the XDP program
+internal/guard/         loader, map management (generated bindings: xdpguard_bpfel.*)
+cmd/xdpguard/           CLI and metrics
+```
+
+## Roadmap
+
+- ssh-ips backend: write ssh-ips bans into the blocklist instead of iptables
+- Benchmark against iptables and nftables sets with a packet generator
+- Blocklist feed refresh (download, diff, apply)
