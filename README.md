@@ -6,7 +6,7 @@ Drops traffic from blocked networks and rate-limits new TCP connections per sour
 packet ─► XDP program (in the driver)
             ├─ not IPv4/IPv6 or truncated ─────────────► pass
             ├─ source in blocklist, ban active ────────► DROP   (LPM trie, IPv4 + IPv6, CIDRs)
-            ├─ TCP SYN to protected port, over rate ───► DROP   (per-source GCRA, LRU map)
+            ├─ TCP SYN to protected port, over rate ───► DROP   (per-source GCRA, hash table)
             └─ otherwise ──────────────────────────────► pass
 Go control plane: load, attach, ban/unban, sweep expired bans, Prometheus metrics
 ```
@@ -64,13 +64,13 @@ sudo systemctl enable --now xdpguard
 
 Times include the generator's share, which is the same in every row. xdpguard drops about 28% more packets per core than ipset, and its cost doesn't grow with the list. When packets arrive as `sk_buff`s (generic mode, veth), it is the **slowest** option, so prefer ipset or nftables there.
 
-The SYN limiter was compared with iptables `hashlimit` and an nftables dynamic set. Against up to 1,000 sources it limits the same and costs the least (644–676 ns per SYN against 819–925 ns). Against floods from 100k or more sources, every per-source limiter costs more than no filter, and xdpguard the most; see [Limits](#limits).
+The SYN limiter was compared with iptables `hashlimit` and an nftables dynamic set. It was the cheapest in every case: 632–687 ns per SYN against 830–911 ns when limiting up to 1,000 sources, and within 5–13% of no filter when the flood came from 100k–1M sources, where hashlimit and nftables cost up to 4.5 times more.
 
 ## Design
 
 - **Blocklist:** two `LPM_TRIE` maps (IPv4 and IPv6) of up to 1M networks each. IPv4-mapped IPv6 bans become IPv4 bans.
 - **Expiry in the kernel:** each ban stores its expiry in `CLOCK_BOOTTIME`, which wall-clock changes don't affect. The program checks it on every packet, so a ban ends on time even if xdpguard has stopped. `run` also deletes expired entries every 10 seconds to free space.
-- **Rate limit:** GCRA (generic cell rate algorithm) on TCP SYNs without ACK, per source, for the ports given with `--port`. It keeps one 64-bit timestamp per source, in an `LRU_HASH` of 256k sources. CPUs updating the same source at once can let a few extra SYNs through. That's acceptable for flood control, and it avoids locks.
+- **Rate limit:** GCRA (generic cell rate algorithm) on TCP SYNs without ACK, per source, for the ports given with `--port`. The state is a 64-bit timestamp per source, kept in a fixed array of 65,536 four-way buckets (262,144 sources), one cache line each. A source is found by a 64-bit hash seeded at load. A full bucket replaces the entry due earliest, so floods of new sources replace each other before they replace a limited source. This keeps the cost per SYN flat as a flood spreads over millions of sources; see [bench/README.md](bench/README.md#why-xdpguard-uses-its-own-table). CPUs updating the same source at once can let a few extra SYNs through. That's acceptable for flood control, and it avoids locks.
 - **Parsing:** handles up to two VLAN tags. IPv4 fragments other than the first are never rate limited, because only the first carries the TCP header. IPv6 extension headers aren't walked, so such packets are never rate limited.
 - **Counters:** packets and bytes per verdict in a per-CPU array, exposed by `stats` and as `xdpguard_packets_total`, `xdpguard_bytes_total` and `xdpguard_bans` on `--metrics`.
 
@@ -80,6 +80,8 @@ The SYN limiter was compared with iptables `hashlimit` and an nftables dynamic s
 
 - IPv4 and IPv6 CIDR bans, expired bans, and unban
 - the SYN burst limit, and that ACK packets and unprotected ports are never limited
+- a limited source staying limited through a flood of 600k new sources
+- loading with pinned maps: bans survive a reload, and a rate table pinned by an older version is replaced
 - VLAN tags, ARP, truncated packets, and the counters
 
 Checked end-to-end on a veth pair with a network namespace as the attacker, in native mode:
@@ -95,7 +97,7 @@ Checked end-to-end on a veth pair with a network namespace as the attacker, in n
 
 ## Limits
 
-- **Spoofed or very wide SYN floods:** a per-source limit doesn't stop floods with random source addresses. Each source looks new, and the LRU map churns. In the [SYN benchmark](bench/README.md#benchmark-syn-rate-limiter), a flood from 100k sources cost 3.3 times more per SYN with the limiter on than with no filter, and 7.7 times more from 1M sources; hashlimit and nftables also cost more, but less. For those floods, rely on SYN cookies (`net.ipv4.tcp_syncookies`) and leave `--port` off. xdpguard targets real sources: brute force, scanners, botnets and known-bad feeds. Against up to 1,000 sources it was the cheapest of the three limiters (644–676 ns per SYN against 819–925 ns).
+- **Spoofed or very wide SYN floods:** a per-source limit doesn't stop floods with random source addresses, because each source sends only a few SYNs. The limiter stays cheap under them (5–13% over no filter in the benchmark), but they get through. Rely on SYN cookies (`net.ipv4.tcp_syncookies`) for those. xdpguard targets real sources: brute force, scanners, botnets and known-bad feeds.
 - **Ingress only:** XDP only sees packets arriving on the attached interface. Attach to each interface that needs protection.
 - **NAT and shared addresses:** clients behind one NAT address share a rate limit and share bans.
 - **Generic mode, or traffic already in `sk_buff`s (veth):** xdpguard works there, but in the benchmark it was slower than ipset and nftables, and it added 190–200 ns to legitimate packets. Use native mode on a NIC whose driver supports XDP.
@@ -112,5 +114,4 @@ cmd/xdpguard/           CLI and metrics
 ## Roadmap
 
 - Benchmark on a physical NIC with an external generator, and with RSS over several CPUs
-- Cheaper SYN state under many sources: per-CPU LRU (`BPF_F_NO_COMMON_LRU`), smaller entries, or a global SYN-rate check before tracking sources
 - Blocklist feed refresh (download, diff, apply)

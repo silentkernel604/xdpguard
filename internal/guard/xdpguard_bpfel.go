@@ -42,9 +42,13 @@ type xdpguardLpmV6Key struct {
 	Addr      [16]uint8
 }
 
-type xdpguardSrcKey struct {
-	_    structs.HostLayout
-	Addr [16]uint8
+type xdpguardSynBucket struct {
+	_ structs.HostLayout
+	E [4]struct {
+		_   structs.HostLayout
+		Tag uint64
+		Tat uint64
+	}
 }
 
 // Names of all BPF objects in the ELF.
@@ -58,6 +62,7 @@ const (
 	xdpguardMapStats          = "stats"
 	xdpguardMapSynState       = "syn_state"
 	xdpguardProgXdpguard      = "xdpguard"
+	xdpguardVarHashSeed       = "hash_seed"
 )
 
 // loadXdpguard returns the embedded CollectionSpec for xdpguard.
@@ -121,6 +126,7 @@ type xdpguardMapSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type xdpguardVariableSpecs struct {
+	HashSeed *ebpf.VariableSpec `ebpf:"hash_seed"`
 }
 
 // xdpguardObjects contains all objects after they have been loaded into the kernel.
@@ -166,6 +172,7 @@ func (m *xdpguardMaps) Close() error {
 //
 // It can be passed to loadXdpguardObjects or ebpf.CollectionSpec.LoadAndAssign.
 type xdpguardVariables struct {
+	HashSeed *ebpf.Variable `ebpf:"hash_seed"`
 }
 
 // xdpguardPrograms contains all programs after they have been loaded into the kernel.

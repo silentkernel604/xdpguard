@@ -1,6 +1,7 @@
 package guard
 
 import (
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/cilium/ebpf"
@@ -38,13 +40,25 @@ func Load(pinPath string) (*Guard, error) {
 	if err != nil {
 		return nil, err
 	}
+	var seed [8]byte
+	if _, err := rand.Read(seed[:]); err != nil {
+		return nil, err
+	}
+	if err := spec.Variables["hash_seed"].Set(binary.NativeEndian.Uint64(seed[:])); err != nil {
+		return nil, fmt.Errorf("set hash seed: %w", err)
+	}
 	opts := &ebpf.CollectionOptions{}
 	if pinPath != "" {
 		if err := ensureBPFFS(pinPath); err != nil {
 			return nil, err
 		}
-		for _, m := range spec.Maps {
-			m.Pinning = ebpf.PinByName
+		if err := dropStaleRateState(pinPath, spec.Maps["syn_state"]); err != nil {
+			return nil, err
+		}
+		for name, m := range spec.Maps {
+			if !strings.HasPrefix(name, ".") { // not .rodata and the like
+				m.Pinning = ebpf.PinByName
+			}
 		}
 		opts.Maps.PinPath = pinPath
 	}
@@ -60,6 +74,31 @@ func Load(pinPath string) (*Guard, error) {
 		BlocklistV4: objs.BlocklistV4, BlocklistV6: objs.BlocklistV6, Config: objs.Config,
 		ProtectedPorts: objs.ProtectedPorts, SynState: objs.SynState, StatsMap: objs.Stats,
 	}}, nil
+}
+
+// dropStaleRateState removes a pinned syn_state whose layout differs from
+// this program's (left by an older version), so that loading doesn't fail.
+// It only holds rate-limit timers, which are safe to lose; bans are never
+// removed this way.
+func dropStaleRateState(pinPath string, want *ebpf.MapSpec) error {
+	path := filepath.Join(pinPath, "syn_state")
+	m, err := ebpf.LoadPinnedMap(path, nil)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	info, err := m.Info()
+	m.Close()
+	if err != nil {
+		return err
+	}
+	if info.Type == want.Type && info.KeySize == want.KeySize &&
+		info.ValueSize == want.ValueSize && info.MaxEntries == want.MaxEntries {
+		return nil
+	}
+	return os.Remove(path)
 }
 
 // Open opens the maps pinned by a running xdpguard.

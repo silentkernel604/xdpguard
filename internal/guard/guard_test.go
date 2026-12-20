@@ -3,8 +3,10 @@ package guard
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -42,6 +44,12 @@ func run(t *testing.T, g *Guard, pkt []byte) uint32 {
 		t.Fatal(err)
 	}
 	return ret
+}
+
+// setSource rewrites the source of an IPv4 packet from packet.
+func setSource(pkt []byte, src netip.Addr) {
+	a := src.As4()
+	copy(pkt[14+12:], a[:])
 }
 
 type tcpFlags struct{ syn, ack bool }
@@ -199,6 +207,45 @@ func TestSynRateLimit(t *testing.T) {
 	}
 }
 
+// A flood from many new sources, more than the table holds, must not reset
+// the limit of a source that is already limited, and must not be limited
+// itself: each new source sends one SYN.
+func TestSynRateLimitManySources(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow")
+	}
+	g := load(t)
+	must(t, g.SetProtectedPorts([]uint16{22}))
+	// One SYN per 100 s, so the attacker can't earn SYNs back while the
+	// flood runs.
+	must(t, g.SetRateLimit(0.01, 3))
+
+	attacker := packet("198.51.100.1", "10.0.0.1", 22, syn)
+	for i := 0; i < 4; i++ {
+		run(t, g, attacker)
+	}
+	if run(t, g, attacker) != xdpDrop {
+		t.Fatal("attacker not limited after its burst")
+	}
+
+	const sources = 600_000 // over twice the table's 262144 entries
+	limited := 0
+	pkt := packet("100.64.0.0", "10.0.0.1", 22, syn)
+	for i := 0; i < sources; i++ {
+		src := netip.AddrFrom4([4]byte{100, 64 + byte(i>>16), byte(i >> 8), byte(i)})
+		setSource(pkt, src)
+		if run(t, g, pkt) != xdpPass {
+			limited++
+		}
+	}
+	if limited != 0 {
+		t.Errorf("%d of %d one-SYN sources were limited", limited, sources)
+	}
+	if run(t, g, attacker) != xdpDrop {
+		t.Error("the flood of new sources reset the attacker's limit")
+	}
+}
+
 func TestOddPackets(t *testing.T) {
 	g := load(t)
 	must(t, g.Ban(netip.MustParsePrefix("0.0.0.0/0"), time.Time{}))
@@ -255,5 +302,43 @@ func must(t *testing.T, err error) {
 			t.Fatalf("%+v", verr)
 		}
 		t.Fatal(err)
+	}
+}
+
+// Loading with a pin path keeps bans across loads, lets Open reach the
+// maps, and replaces a syn_state pinned by an older version (an LRU hash).
+func TestPinned(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("loading eBPF needs root: run with sudo")
+	}
+	_ = rlimit.RemoveMemlock()
+	dir := filepath.Join("/sys/fs/bpf", fmt.Sprintf("xdpguard-test-%d", os.Getpid()))
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	must(t, os.MkdirAll(dir, 0o700))
+
+	old, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.LRUHash, KeySize: 16, ValueSize: 8, MaxEntries: 1024})
+	must(t, err)
+	must(t, old.Pin(filepath.Join(dir, "syn_state")))
+	old.Close()
+
+	g, err := Load(dir)
+	must(t, err)
+	ban := netip.MustParsePrefix("192.0.2.0/24")
+	must(t, g.Ban(ban, time.Time{}))
+	g.Close()
+
+	g, err = Load(dir)
+	must(t, err)
+	defer g.Close()
+	if info, err := g.SynState.Info(); err != nil || info.Type != ebpf.Array {
+		t.Errorf("syn_state not replaced: %v %v", info, err)
+	}
+	o, err := Open(dir)
+	must(t, err)
+	defer o.Close()
+	bans, err := o.Bans()
+	must(t, err)
+	if len(bans) != 1 {
+		t.Errorf("bans after reload: %v, want %s", bans, ban)
 	}
 }

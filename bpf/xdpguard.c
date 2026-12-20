@@ -20,7 +20,7 @@
 char LICENSE[] SEC("license") = "GPL";
 
 #define MAX_BLOCKED (1 << 20)
-#define MAX_SOURCES (1 << 18)
+#define MAX_SOURCES (1 << 18) // SYN rate-limit table entries
 #define IP_MF 0x2000
 #define IP_OFFSET 0x1fff
 #define ETH_P_8021Q_ 0x8100
@@ -85,14 +85,39 @@ struct src_key {
 	__u8 addr[16];
 };
 
-// GCRA state: the time at which the source's next SYN is "due". LRU
-// eviction forgets the quietest sources first.
+// GCRA state per source, in a fixed table of buckets. A bucket is one
+// cache line of SYN_WAYS entries, so a SYN touches one line: no locks, no
+// lists and no allocation, even when every SYN comes from a new source.
+// An entry holds a 64-bit hash of the source (seeded at load, so sources
+// can't be chosen to collide) and the time its next SYN is "due". A full
+// bucket replaces the entry due earliest: an entry already due carries no
+// state, and a limited source is due in the future, so floods of new
+// sources replace each other before they replace a limited source.
+#define SYN_WAYS 4
+#define SYN_BUCKETS (MAX_SOURCES / SYN_WAYS)
+#define SYN_BUCKET_BITS 16 // log2(SYN_BUCKETS)
+
+_Static_assert(SYN_BUCKETS == 1 << SYN_BUCKET_BITS, "SYN_BUCKET_BITS");
+_Static_assert(sizeof(struct src_key) == 16, "src_key");
+
+struct syn_entry {
+	__u64 tag; // hash of the source, never 0; 0 = empty
+	__u64 tat; // CLOCK_BOOTTIME ns
+};
+
+struct syn_bucket {
+	struct syn_entry e[SYN_WAYS];
+};
+
 struct {
-	__uint(type, BPF_MAP_TYPE_LRU_HASH);
-	__uint(max_entries, MAX_SOURCES);
-	__type(key, struct src_key);
-	__type(value, __u64);
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, SYN_BUCKETS);
+	__type(key, __u32);
+	__type(value, struct syn_bucket);
 } syn_state SEC(".maps");
+
+// Set by the loader to a random value.
+volatile const __u64 hash_seed = 0;
 
 enum stat {
 	STAT_PASS = 0,
@@ -129,9 +154,20 @@ static __always_inline int ban_active(struct ban *b, __u64 now)
 	return b && (b->expires == 0 || b->expires > now);
 }
 
+static __always_inline __u64 mix(__u64 h)
+{
+	h ^= h >> 33;
+	h *= 0xff51afd7ed558ccdULL;
+	h ^= h >> 33;
+	h *= 0xc4ceb9fe1a85ec53ULL;
+	h ^= h >> 33;
+	return h;
+}
+
 // Generic cell rate algorithm: allows one SYN per interval on average and
 // a burst of burst/interval extra SYNs. Racing CPUs may let a few extra
-// SYNs through; that is acceptable for flood protection.
+// SYNs through, or rarely judge one SYN against another source's entry
+// while it is being replaced; both are acceptable for flood protection.
 static __always_inline int syn_allowed(struct src_key *src, __u64 now)
 {
 	__u32 zero = 0;
@@ -139,16 +175,36 @@ static __always_inline int syn_allowed(struct src_key *src, __u64 now)
 	if (!cfg || cfg->syn_interval_ns == 0)
 		return 1;
 
-	__u64 *tat = bpf_map_lookup_elem(&syn_state, src);
-	if (!tat) {
-		__u64 next = now + cfg->syn_interval_ns;
-		bpf_map_update_elem(&syn_state, src, &next, BPF_ANY);
+	__u64 a, b;
+	__builtin_memcpy(&a, &src->addr[0], 8);
+	__builtin_memcpy(&b, &src->addr[8], 8);
+	__u64 h = mix(mix(a ^ hash_seed) ^ b);
+	__u32 idx = h >> (64 - SYN_BUCKET_BITS);
+	__u64 tag = h | 1;
+
+	struct syn_bucket *bkt = bpf_map_lookup_elem(&syn_state, &idx);
+	if (!bkt)
+		return 1;
+
+	struct syn_entry *e = NULL, *victim = &bkt->e[0];
+#pragma unroll
+	for (int i = 0; i < SYN_WAYS; i++) {
+		if (bkt->e[i].tag == tag) {
+			e = &bkt->e[i];
+			break;
+		}
+		if (bkt->e[i].tat < victim->tat)
+			victim = &bkt->e[i];
+	}
+	if (!e) {
+		victim->tag = tag;
+		victim->tat = now + cfg->syn_interval_ns;
 		return 1;
 	}
-	__u64 t = *tat > now ? *tat : now;
+	__u64 t = e->tat > now ? e->tat : now;
 	if (t - now > cfg->syn_burst_ns)
 		return 0;
-	*tat = t + cfg->syn_interval_ns;
+	e->tat = t + cfg->syn_interval_ns;
 	return 1;
 }
 
